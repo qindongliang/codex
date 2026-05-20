@@ -27,7 +27,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -94,6 +93,8 @@ use http::StatusCode as HttpStatusCode;
 use reqwest::StatusCode;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
@@ -147,6 +148,9 @@ const RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE: &str = "responses_websockets=20
 const RESPONSES_ENDPOINT: &str = "/responses";
 const RESPONSES_COMPACT_ENDPOINT: &str = "/responses/compact";
 const MEMORIES_SUMMARIZE_ENDPOINT: &str = "/memories/trace_summarize";
+const MAX_WEBSOCKET_FALLBACK_RECOVERY_ATTEMPTS: u64 = 3;
+const WEBSOCKET_FALLBACK_COOLDOWN_MS: [u64; MAX_WEBSOCKET_FALLBACK_RECOVERY_ATTEMPTS as usize] =
+    [60_000, 5 * 60_000, 15 * 60_000];
 #[cfg(test)]
 pub(crate) const WEBSOCKET_CONNECT_TIMEOUT: Duration =
     Duration::from_millis(DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS);
@@ -176,7 +180,8 @@ struct ModelClientState {
     beta_features_header: Option<String>,
     include_attestation: bool,
     attestation_provider: Option<Arc<dyn AttestationProvider>>,
-    disable_websockets: AtomicBool,
+    websocket_disabled_until_epoch_ms: AtomicU64,
+    websocket_fallback_recovery_attempts: AtomicU64,
     cached_websocket_session: StdMutex<WebsocketSession>,
 }
 
@@ -345,7 +350,8 @@ impl ModelClient {
                 beta_features_header,
                 include_attestation,
                 attestation_provider,
-                disable_websockets: AtomicBool::new(false),
+                websocket_disabled_until_epoch_ms: AtomicU64::new(0),
+                websocket_fallback_recovery_attempts: AtomicU64::new(0),
                 cached_websocket_session: StdMutex::new(WebsocketSession::default()),
             }),
         }
@@ -408,8 +414,27 @@ impl ModelClient {
         _model_info: &ModelInfo,
     ) -> bool {
         let websocket_enabled = self.responses_websocket_enabled();
-        let activated =
-            websocket_enabled && !self.state.disable_websockets.swap(true, Ordering::Relaxed);
+        let activated = if websocket_enabled {
+            let recovery_attempts = self
+                .state
+                .websocket_fallback_recovery_attempts
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            let disabled_until_epoch_ms = if recovery_attempts
+                <= MAX_WEBSOCKET_FALLBACK_RECOVERY_ATTEMPTS
+            {
+                let cooldown_ms = WEBSOCKET_FALLBACK_COOLDOWN_MS[(recovery_attempts - 1) as usize];
+                current_epoch_ms().saturating_add(cooldown_ms)
+            } else {
+                u64::MAX
+            };
+            self.state
+                .websocket_disabled_until_epoch_ms
+                .store(disabled_until_epoch_ms, Ordering::Relaxed);
+            true
+        } else {
+            false
+        };
         if activated {
             warn!("falling back to HTTP");
             session_telemetry.counter(
@@ -421,6 +446,15 @@ impl ModelClient {
 
         self.store_cached_websocket_session(WebsocketSession::default());
         activated
+    }
+
+    fn record_websocket_success(&self) {
+        self.state
+            .websocket_fallback_recovery_attempts
+            .store(0, Ordering::Relaxed);
+        self.state
+            .websocket_disabled_until_epoch_ms
+            .store(0, Ordering::Relaxed);
     }
 
     /// Compacts the current conversation history using the Compact endpoint.
@@ -769,13 +803,15 @@ impl ModelClient {
     ///
     /// WebSocket use is controlled by provider capability and session-scoped fallback state.
     pub fn responses_websocket_enabled(&self) -> bool {
-        if !self.state.provider.info().supports_websockets
-            || self.state.disable_websockets.load(Ordering::Relaxed)
-        {
+        if !self.state.provider.info().supports_websockets {
             return false;
         }
 
-        true
+        let disabled_until_epoch_ms = self
+            .state
+            .websocket_disabled_until_epoch_ms
+            .load(Ordering::Relaxed);
+        disabled_until_epoch_ms != u64::MAX && current_epoch_ms() >= disabled_until_epoch_ms
     }
 
     /// Returns auth + provider configuration resolved from the current session auth state.
@@ -1267,6 +1303,7 @@ impl ModelClientSession {
                         stream,
                         session_telemetry.clone(),
                         inference_trace_attempt,
+                        StreamCompletionHook::None,
                     );
                     return Ok(stream);
                 }
@@ -1441,6 +1478,7 @@ impl ModelClientSession {
                 stream_result,
                 session_telemetry.clone(),
                 inference_trace_attempt,
+                StreamCompletionHook::WebsocketSuccess(self.client.clone()),
             );
             self.websocket_session.last_response_rx = Some(last_request_rx);
             return Ok(WebsocketStreamOutcome::Stream(stream));
@@ -1597,10 +1635,11 @@ impl ModelClientSession {
         }
     }
 
-    /// Permanently disables WebSockets for this Codex session and resets WebSocket state.
+    /// Disables WebSockets for this Codex session until the next recovery window.
     ///
     /// This is used after exhausting the provider retry budget, to force subsequent requests onto
-    /// the HTTP transport.
+    /// the HTTP transport. A small number of later requests may retry WebSockets after increasing
+    /// cooldowns, so transient transport failures can recover without restarting the session.
     ///
     /// Returns `true` if this call activated fallback, or `false` if fallback was already active.
     pub(crate) fn try_switch_fallback_transport(
@@ -1614,6 +1653,15 @@ impl ModelClientSession {
         self.websocket_session = WebsocketSession::default();
         activated
     }
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 /// Parses per-turn metadata into an HTTP header value.
@@ -1712,10 +1760,16 @@ fn parent_thread_id_header_value(session_source: &SessionSource) -> Option<Strin
 const RESPONSE_STREAM_CHANNEL_CAPACITY: usize = 1600;
 const STREAM_DROPPED_REASON: &str = "response stream dropped before provider terminal event";
 
+enum StreamCompletionHook {
+    None,
+    WebsocketSuccess(ModelClient),
+}
+
 fn map_response_stream(
     api_stream: codex_api::ResponseStream,
     session_telemetry: SessionTelemetry,
     inference_trace_attempt: InferenceTraceAttempt,
+    completion_hook: StreamCompletionHook,
 ) -> (ResponseStream, oneshot::Receiver<LastResponse>) {
     let codex_api::ResponseStream {
         rx_event,
@@ -1730,6 +1784,7 @@ fn map_response_stream(
         api_stream,
         session_telemetry,
         inference_trace_attempt,
+        completion_hook,
     )
 }
 
@@ -1738,6 +1793,7 @@ fn map_response_events<S>(
     api_stream: S,
     session_telemetry: SessionTelemetry,
     inference_trace_attempt: InferenceTraceAttempt,
+    completion_hook: StreamCompletionHook,
 ) -> (ResponseStream, oneshot::Receiver<LastResponse>)
 where
     S: futures::Stream<Item = std::result::Result<ResponseEvent, ApiError>>
@@ -1817,6 +1873,12 @@ where
                             response_id: response_id.clone(),
                             items_added: std::mem::take(&mut items_added),
                         });
+                    }
+                    match &completion_hook {
+                        StreamCompletionHook::None => {}
+                        StreamCompletionHook::WebsocketSuccess(client) => {
+                            client.record_websocket_success();
+                        }
                     }
                     if tx_event
                         .send(Ok(ResponseEvent::Completed {

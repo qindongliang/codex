@@ -1,12 +1,15 @@
 use super::AuthRequestTelemetryContext;
+use super::MAX_WEBSOCKET_FALLBACK_RECOVERY_ATTEMPTS;
 use super::ModelClient;
 use super::PendingUnauthorizedRetry;
+use super::StreamCompletionHook;
 use super::UnauthorizedRecoveryExecution;
 use super::X_CODEX_INSTALLATION_ID_HEADER;
 use super::X_CODEX_PARENT_THREAD_ID_HEADER;
 use super::X_CODEX_TURN_METADATA_HEADER;
 use super::X_CODEX_WINDOW_ID_HEADER;
 use super::X_OPENAI_SUBAGENT_HEADER;
+use super::current_epoch_ms;
 use crate::AttestationContext;
 use crate::AttestationProvider;
 use crate::GenerateAttestationFuture;
@@ -78,6 +81,24 @@ fn test_model_client(session_source: SessionSource) -> ModelClient {
     )
 }
 
+fn test_websocket_model_client() -> ModelClient {
+    let provider = ModelProviderInfo::create_openai_provider(Some("https://example.com/v1".into()));
+    let thread_id = ThreadId::new();
+    ModelClient::new(
+        /*auth_manager*/ None,
+        thread_id.into(),
+        thread_id,
+        /*installation_id*/ "11111111-1111-4111-8111-111111111111".to_string(),
+        provider,
+        SessionSource::Cli,
+        /*model_verbosity*/ None,
+        /*enable_request_compression*/ false,
+        /*include_timing_metrics*/ false,
+        /*beta_features_header*/ None,
+        /*attestation_provider*/ None,
+    )
+}
+
 fn test_model_info() -> ModelInfo {
     serde_json::from_value(json!({
         "slug": "gpt-test",
@@ -106,6 +127,99 @@ fn test_model_info() -> ModelInfo {
         "experimental_supported_tools": []
     }))
     .expect("deserialize test model info")
+}
+
+#[test]
+fn websocket_fallback_recovers_after_cooldown() {
+    let client = test_websocket_model_client();
+    let model_info = test_model_info();
+    let session_telemetry = test_session_telemetry();
+
+    assert!(client.responses_websocket_enabled());
+    assert!(client.force_http_fallback(&session_telemetry, &model_info));
+    assert!(!client.responses_websocket_enabled());
+
+    client
+        .state
+        .websocket_disabled_until_epoch_ms
+        .store(current_epoch_ms().saturating_sub(1), Ordering::Relaxed);
+
+    assert!(client.responses_websocket_enabled());
+}
+
+#[test]
+fn websocket_fallback_stops_recovering_after_retry_budget() {
+    let client = test_websocket_model_client();
+    let model_info = test_model_info();
+    let session_telemetry = test_session_telemetry();
+
+    for _ in 0..MAX_WEBSOCKET_FALLBACK_RECOVERY_ATTEMPTS {
+        assert!(client.force_http_fallback(&session_telemetry, &model_info));
+        assert!(!client.responses_websocket_enabled());
+        client
+            .state
+            .websocket_disabled_until_epoch_ms
+            .store(current_epoch_ms().saturating_sub(1), Ordering::Relaxed);
+        assert!(client.responses_websocket_enabled());
+    }
+
+    assert!(client.force_http_fallback(&session_telemetry, &model_info));
+
+    assert!(!client.responses_websocket_enabled());
+}
+
+#[test]
+fn websocket_success_resets_fallback_recovery_budget() {
+    let client = test_websocket_model_client();
+    let model_info = test_model_info();
+    let session_telemetry = test_session_telemetry();
+
+    for _ in 0..MAX_WEBSOCKET_FALLBACK_RECOVERY_ATTEMPTS {
+        assert!(client.force_http_fallback(&session_telemetry, &model_info));
+        client
+            .state
+            .websocket_disabled_until_epoch_ms
+            .store(current_epoch_ms().saturating_sub(1), Ordering::Relaxed);
+        assert!(client.responses_websocket_enabled());
+    }
+
+    client.record_websocket_success();
+
+    for _ in 0..MAX_WEBSOCKET_FALLBACK_RECOVERY_ATTEMPTS {
+        assert!(client.force_http_fallback(&session_telemetry, &model_info));
+        client
+            .state
+            .websocket_disabled_until_epoch_ms
+            .store(current_epoch_ms().saturating_sub(1), Ordering::Relaxed);
+        assert!(client.responses_websocket_enabled());
+    }
+}
+
+#[tokio::test]
+async fn websocket_completed_event_resets_fallback_recovery_budget() {
+    let client = test_websocket_model_client();
+    let model_info = test_model_info();
+    let session_telemetry = test_session_telemetry();
+
+    assert!(client.force_http_fallback(&session_telemetry, &model_info));
+    assert!(!client.responses_websocket_enabled());
+
+    let api_stream = futures::stream::iter([Ok(ResponseEvent::Completed {
+        response_id: "resp-123".to_string(),
+        token_usage: None,
+        end_turn: Some(true),
+    })]);
+    let (mut stream, _) = super::map_response_events(
+        /*upstream_request_id*/ None,
+        api_stream,
+        session_telemetry,
+        InferenceTraceAttempt::disabled(),
+        StreamCompletionHook::WebsocketSuccess(client.clone()),
+    );
+
+    while stream.next().await.is_some() {}
+
+    assert!(client.responses_websocket_enabled());
 }
 
 fn test_session_telemetry() -> SessionTelemetry {
@@ -346,6 +460,7 @@ async fn dropped_response_stream_traces_cancelled_partial_output() -> anyhow::Re
         api_stream,
         test_session_telemetry(),
         attempt,
+        StreamCompletionHook::None,
     );
 
     let observed = stream
@@ -395,6 +510,7 @@ async fn response_stream_records_last_model_feedback_ids() {
         api_stream,
         test_session_telemetry(),
         InferenceTraceAttempt::disabled(),
+        StreamCompletionHook::None,
     );
 
     while stream.next().await.is_some() {}
@@ -436,6 +552,7 @@ async fn dropped_backpressured_response_stream_traces_cancelled_partial_output()
         api_stream,
         test_session_telemetry(),
         attempt,
+        StreamCompletionHook::None,
     );
 
     // Fill the mapper channel with non-terminal events, then yield one output
